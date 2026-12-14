@@ -28,7 +28,7 @@ CAJA FÍSICA (gaveta):
 """
 
 from collections import defaultdict
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 
 from django.db import transaction
 from django.db.models import Count, Sum
@@ -45,7 +45,7 @@ from .models import (
 )
 
 CERO = Decimal('0.00')
-VERSION_CALCULO = 'fase1b-v1'
+VERSION_CALCULO = 'cierre-armonico-v1'
 
 # Orígenes de PagoCuentaCobrar cuyo dinero YA está contado como PagoVenta
 ORIGENES_YA_CONTADOS = ('COBRO_POS',)
@@ -64,6 +64,39 @@ def _dec(valor):
     if isinstance(valor, Decimal):
         return valor
     return Decimal(str(valor))
+
+
+def _q2(valor):
+    """Cuantiza a 2 decimales con redondeo comercial (medio hacia arriba)."""
+    return _dec(valor).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+
+
+def _repartir_proporcional(total, filas):
+    """
+    Reparte `total` entre filas de efectivo según su esperado en moneda.
+    Ajusta la última fila para que la suma sea exacta (sin centavos perdidos).
+
+    Si no hay referencia (todas en cero), imputa todo a la primera fila para
+    que el encabezado y el desglose sigan cuadrando.
+    """
+    if not filas:
+        return {}
+    base = sum((_dec(f['esperado_en_moneda']) for f in filas), CERO)
+    if base <= 0:
+        reparto = {f['metodo_id']: CERO for f in filas}
+        reparto[filas[0]['metodo_id']] = total
+        return reparto
+
+    reparto = {}
+    asignado = CERO
+    for idx, fila in enumerate(filas):
+        if idx == len(filas) - 1:
+            monto = total - asignado
+        else:
+            monto = _q2(total * _dec(fila['esperado_en_moneda']) / base)
+            asignado += monto
+        reparto[fila['metodo_id']] = max(CERO, monto)
+    return reparto
 
 
 def calcular_preview(sesion):
@@ -93,7 +126,7 @@ def calcular_preview(sesion):
     total_contado = agg_contado['total'] or CERO
     total_credito_emitido = agg_credito['total'] or CERO
     num_facturas = agg_ventas['n'] or 0
-    ticket_promedio = (total_facturado / num_facturas).quantize(Decimal('0.01')) if num_facturas else CERO
+    ticket_promedio = _q2(total_facturado / num_facturas) if num_facturas else CERO
 
     # ------------------------------------------------------------------
     # 2. ESPERADO POR MÉTODO DE PAGO (moneda del método)
@@ -202,12 +235,16 @@ def calcular_preview(sesion):
     total_cobrado = total_pagos_venta + total_abonos_recibos
 
     # ------------------------------------------------------------------
-    # 5. CRÉDITO GENERADO EN EL TURNO (saldo snapshot de CxC de las ventas)
+    # 5. CRÉDITO GENERADO EN EL TURNO (monto emitido, no saldo actual)
+    #    Se usa `monto_total` de la CxC: el saldo_pendiente baja con los
+    #    abonos y subestimaría el crédito otorgado en el turno.
     # ------------------------------------------------------------------
     from .models import CuentaPorCobrar
-    agg_cxc_nuevas = CuentaPorCobrar.objects.filter(
-        venta__sesion_caja=sesion
-    ).aggregate(total=Sum('saldo_pendiente'), n=Count('id'))
+    cxc_nuevas = CuentaPorCobrar.objects.filter(
+        venta__sesion_caja=sesion,
+        venta__estado='PROCESADA',
+    )
+    agg_cxc_nuevas = cxc_nuevas.aggregate(total=Sum('monto_total'), n=Count('id'))
     total_credito_generado = agg_cxc_nuevas['total'] or CERO
     # Detalle de créditos otorgados (para el ticket Z / reporte)
     creditos_detalle = [
@@ -218,9 +255,7 @@ def calcular_preview(sesion):
             'saldo': float(c.saldo_pendiente),
             'estado': c.estado,
         }
-        for c in CuentaPorCobrar.objects.filter(
-            venta__sesion_caja=sesion
-        ).select_related('cliente', 'venta')
+        for c in cxc_nuevas.select_related('cliente', 'venta')
     ]
 
     # ------------------------------------------------------------------
@@ -286,10 +321,10 @@ def calcular_preview(sesion):
     for v in ventas.filter(total_secundaria__gt=0):
         ventas_bs_hist += v.total_principal
         ventas_bs_bs += v.total_secundaria
-    ventas_bs_a_tasa_cierre = (ventas_bs_bs / tasa_cierre).quantize(Decimal('0.01'))
+    ventas_bs_a_tasa_cierre = _q2(ventas_bs_bs / tasa_cierre)
     diferencia_cambiaria = ventas_bs_a_tasa_cierre - ventas_bs_hist
     variacion_tasa_pct = (
-        ((tasa_cierre - tasa_apertura) / tasa_apertura * 100).quantize(Decimal('0.01'))
+        _q2((tasa_cierre - tasa_apertura) / tasa_apertura * 100)
         if tasa_apertura > 0 else CERO
     )
 
@@ -396,6 +431,38 @@ def calcular_preview(sesion):
             "La sesión no tiene tasa_apertura (creada antes de la Fase 1A); se usó la tasa de cierre."
         )
 
+    # El efectivo se cuenta físicamente por moneda, no por método. Si hay más de
+    # un método marcado como efectivo en la misma moneda, el desglose por método
+    # se reparte proporcionalmente y se advierte para corregir la configuración.
+    metodos_efectivo_config = set(
+        MetodoPago.objects.filter(es_efectivo=True)
+        .values_list('moneda_referencia', flat=True)
+    )
+    for moneda, etiqueta in (('PRINCIPAL', 'USD'), ('SECUNDARIA', 'BS')):
+        filas_efectivo = [
+            f for f in por_metodo
+            if f['es_efectivo'] and not f['es_sin_metodo'] and f['moneda'] == moneda
+        ]
+        if len(filas_efectivo) > 1:
+            nombres = ', '.join(f['nombre'] for f in filas_efectivo)
+            preview['advertencias'].append(
+                f"Hay {len(filas_efectivo)} métodos marcados como efectivo en {etiqueta} "
+                f"({nombres}). El conteo físico es por moneda; el desglose por método "
+                "se repartirá proporcionalmente. Deja solo uno como efectivo en el admin."
+            )
+        if moneda not in metodos_efectivo_config:
+            preview['advertencias'].append(
+                f"No hay ningún método marcado como efectivo en {etiqueta}. "
+                "Los cobros en efectivo no se sumarán a la gaveta; revísalo en el admin "
+                "antes de cerrar."
+            )
+
+    if efectivo_esperado_principal < 0 or efectivo_esperado_secundaria < 0:
+        preview['advertencias'].append(
+            "El efectivo esperado en gaveta es negativo en alguna moneda. "
+            "Revisa egresos, vueltos y cobros en efectivo antes de cerrar."
+        )
+
     return preview
 
 
@@ -406,16 +473,20 @@ def crear_cierre(sesion, usuario, declarado_efectivo_principal,
     Crea el CierreCaja + CierrePorMetodoPago (foto inmutable) y cierra la sesión.
 
     - declarado_efectivo_principal/secundaria: lo que el cajero cuenta físicamente (USD/BS).
-    - declarado_por_metodo: lista opcional [{"metodo_id": 1, "declarado_en_moneda": "800.00"}].
-      Solo tiene sentido real para métodos de efectivo; los electrónicos se marcan
-      como conciliados por banco (declarado = esperado, descuadre = 0).
+    - declarado_por_metodo: lista opcional heredada. Se guarda en el snapshot
+      para auditoría, pero el efectivo por método se deriva del conteo global
+      por moneda (declarado_efectivo_principal/secundaria). Los métodos
+      electrónicos se marcan como liquidación bancaria (declarado = esperado).
 
-    Devuelve el CierreCaja creado. Lanza ValueError si la sesión ya tiene cierre.
+    Devuelve el CierreCaja creado. Lanza ValueError si la sesión no está abierta,
+    ya tiene cierre o el conteo es negativo.
     """
     from .models import MetodoPago
 
     declarado_p = _dec(declarado_efectivo_principal)
     declarado_s = _dec(declarado_efectivo_secundaria)
+    if declarado_p < 0 or declarado_s < 0:
+        raise ValueError("El conteo físico no puede ser negativo.")
 
     declarado_map = {}
     for item in (declarado_por_metodo or []):
@@ -423,20 +494,72 @@ def crear_cierre(sesion, usuario, declarado_efectivo_principal,
             declarado_map[int(item['metodo_id'])] = _dec(item.get('declarado_en_moneda'))
 
     with transaction.atomic():
+        if sesion.estado != 'ABIERTA':
+            raise ValueError(f"La sesión #{sesion.id} no está abierta.")
+
+        # Bloqueo pesimista: evita que dos peticiones cierren a la vez.
+        sesion = type(sesion).objects.select_for_update().get(pk=sesion.pk)
+        if sesion.estado != 'ABIERTA':
+            raise ValueError(f"La sesión #{sesion.id} no está abierta.")
         if hasattr(sesion, 'cierre'):
             raise ValueError(f"La sesión #{sesion.id} ya tiene un cierre registrado.")
 
         preview = calcular_preview(sesion)
         tasa_cierre = _dec(preview['tasas']['tasa_cierre'])
         tasa_apertura = _dec(preview['tasas']['tasa_apertura'])
+        if tasa_cierre <= 0:
+            tasa_cierre = Decimal('1.00')
 
         efectivo = preview['efectivo']
         esperado_p = _dec(efectivo['esperado_principal'])
         esperado_s = _dec(efectivo['esperado_secundaria'])
 
-        descuadre_p = declarado_p - esperado_p
-        descuadre_s = declarado_s - esperado_s
-        descuadre_total = descuadre_p + (descuadre_s / tasa_cierre).quantize(Decimal('0.01'))
+        descuadre_p = _q2(declarado_p - esperado_p)
+        descuadre_s = _q2(declarado_s - esperado_s)
+        descuadre_total = _q2(descuadre_p + _q2(descuadre_s / tasa_cierre))
+
+        # ------------------------------------------------------------------
+        # Declarado por método de efectivo (derivado del conteo físico)
+        # ------------------------------------------------------------------
+        # El único conteo físico real es el de la gaveta por moneda. Para que
+        # las filas de efectivo cuadren con ese conteo:
+        #   declarado_neto = conteo_gaveta - fondo + egresos + vueltos
+        declarado_neto = {
+            'PRINCIPAL': _q2(
+                declarado_p - sesion.fondo_inicial_principal
+                + _dec(preview['egresos']['total_principal'])
+                + _dec(preview['vueltos']['entregado_principal'])
+            ),
+            'SECUNDARIA': _q2(
+                declarado_s - sesion.fondo_inicial_secundaria
+                + _dec(preview['egresos']['total_secundaria'])
+                + _dec(preview['vueltos']['entregado_secundaria'])
+            ),
+        }
+
+        esperado_efectivo = {'PRINCIPAL': CERO, 'SECUNDARIA': CERO}
+        filas_efectivo = {'PRINCIPAL': [], 'SECUNDARIA': []}
+        for fila in preview['por_metodo']:
+            if not fila['es_efectivo']:
+                continue
+            moneda = fila['moneda'] if fila['moneda'] in ('PRINCIPAL', 'SECUNDARIA') else 'PRINCIPAL'
+            esperado_efectivo[moneda] += _dec(fila['esperado_en_moneda'])
+            if fila['metodo_id']:
+                filas_efectivo[moneda].append(fila)
+
+        declarado_por_metodo_efectivo = {}
+        for moneda, filas in filas_efectivo.items():
+            total_esperado = esperado_efectivo[moneda]
+            total_clasificado = sum(
+                (_dec(f['esperado_en_moneda']) for f in filas), CERO
+            )
+            if total_esperado > 0 and total_clasificado > 0:
+                objetivo = _q2(
+                    declarado_neto[moneda] * total_clasificado / total_esperado
+                )
+                declarado_por_metodo_efectivo.update(
+                    _repartir_proporcional(objetivo, filas)
+                )
 
         vueltos = preview['vueltos']
         resumen = preview['resumen']
@@ -466,41 +589,53 @@ def crear_cierre(sesion, usuario, declarado_efectivo_principal,
                 preview['diferencia_cambiaria']['diferencia_principal']
             ),
             snapshot_json={
+                'version_calculo': VERSION_CALCULO,
                 'preview': preview,
                 'declarado_efectivo_principal': float(declarado_p),
                 'declarado_efectivo_secundaria': float(declarado_s),
+                # Lo que envió el cliente (legado, solo auditoría).
                 'declarado_por_metodo': [
                     {'metodo_id': k, 'declarado_en_moneda': float(v)}
                     for k, v in declarado_map.items()
+                ],
+                # Lo que realmente se guardó en CierrePorMetodoPago.
+                'declarado_por_metodo_derivado': [
+                    {'metodo_id': k, 'declarado_en_moneda': float(v)}
+                    for k, v in declarado_por_metodo_efectivo.items()
                 ],
             },
             observacion=observacion or '',
             firma_cajero=firma_cajero or '',
         )
 
-        # --- Filas por método ---
-        efectivo_por_moneda = {
-            'PRINCIPAL': declarado_p,
-            'SECUNDARIA': declarado_s,
-        }
+        # --- Filas por método (catálogo en una sola consulta: sin N+1) ---
+        metodos_catalogo = MetodoPago.objects.in_bulk([
+            f['metodo_id'] for f in preview['por_metodo'] if f['metodo_id']
+        ])
+
         for fila in preview['por_metodo']:
             metodo_id = fila['metodo_id']
             esperado_moneda = _dec(fila['esperado_en_moneda'])
-            esperado_equiv = _dec(fila['esperado_equivalente_principal'])
+            esperado_equiv = _q2(fila['esperado_equivalente_principal'])
 
             if fila.get('es_sin_metodo') or metodo_id is None:
                 # Fila "(SIN MÉTODO)": visible en snapshot + advertencia, sin fila
                 # en CierrePorMetodoPago (no hay metodo_id real al que asociarla).
                 continue
 
-            metodo = MetodoPago.objects.get(pk=metodo_id)
+            metodo = metodos_catalogo.get(metodo_id)
+            if metodo is None:
+                continue
 
             if metodo.es_efectivo:
-                declarado_moneda = declarado_map.get(
-                    metodo_id, efectivo_por_moneda.get(fila['moneda'], CERO)
-                )
-                descuadre_moneda = declarado_moneda - esperado_moneda
+                declarado_moneda = declarado_por_metodo_efectivo.get(metodo_id, CERO)
+                descuadre_moneda = _q2(declarado_moneda - esperado_moneda)
                 observacion_fila = ''
+                if len(filas_efectivo.get(metodo.moneda_referencia, [])) > 1:
+                    observacion_fila = (
+                        'Reparto proporcional: hay varios métodos de efectivo '
+                        'en la misma moneda; el conteo físico es por moneda.'
+                    )
             else:
                 # Dinero electrónico: va al banco, no se arquea físicamente
                 declarado_moneda = esperado_moneda
@@ -508,11 +643,11 @@ def crear_cierre(sesion, usuario, declarado_efectivo_principal,
                 observacion_fila = 'Liquidación bancaria (no se arquea en gaveta)'
 
             if metodo.moneda_referencia == 'SECUNDARIA':
-                declarado_equiv = (declarado_moneda / tasa_cierre).quantize(Decimal('0.01'))
-                descuadre_equiv = (descuadre_moneda / tasa_cierre).quantize(Decimal('0.01'))
+                declarado_equiv = _q2(declarado_moneda / tasa_cierre)
+                descuadre_equiv = _q2(descuadre_moneda / tasa_cierre)
             else:
-                declarado_equiv = declarado_moneda
-                descuadre_equiv = descuadre_moneda
+                declarado_equiv = _q2(declarado_moneda)
+                descuadre_equiv = _q2(descuadre_moneda)
 
             CierrePorMetodoPago.objects.create(
                 cierre=cierre,
@@ -539,16 +674,14 @@ def crear_cierre(sesion, usuario, declarado_efectivo_principal,
 
 def cierre_minimo_para_legacy(sesion, usuario, declarado_p, declarado_s):
     """
-    Helper para el endpoint LEGACY PUT /api/v1/pos/caja/ (cierre a ciegas).
-    Crea el snapshot de cierre sin romper el flujo viejo: nunca lanza excepción.
-    Devuelve el CierreCaja o None.
+    Compatibilidad con el endpoint LEGACY PUT /api/v1/pos/caja/.
+
+    Usa el MISMO camino atómico que el cierre normal. Ya no oculta errores:
+    si el snapshot falla, la excepción sube y la sesión NO se cierra.
     """
-    try:
-        return crear_cierre(
-            sesion, usuario,
-            declarado_efectivo_principal=declarado_p,
-            declarado_efectivo_secundaria=declarado_s,
-            observacion='Cierre creado automáticamente por el flujo legacy (PUT /pos/caja/).',
-        )
-    except Exception:
-        return None
+    return crear_cierre(
+        sesion, usuario,
+        declarado_efectivo_principal=declarado_p,
+        declarado_efectivo_secundaria=declarado_s,
+        observacion='Cierre registrado por el flujo legacy (PUT /pos/caja/).',
+    )

@@ -2347,10 +2347,18 @@ class CierreCaja(models.Model):
     @property
     def requiere_revision(self):
         """True si hay algún descuadre fuera de tolerancia (±$0.01 / ±Bs 1)."""
-        return (
+        if (
             abs(self.descuadre_principal) > Decimal('0.01')
             or abs(self.descuadre_secundaria) > Decimal('1.00')
-        )
+        ):
+            return True
+        # El desglose por método también debe cuadrar: antes solo se miraba el
+        # encabezado y un reparto mal hecho (+85 USD) quedaba marcado como OK.
+        for fila in self.por_metodo.all():
+            tolerancia = Decimal('1.00') if fila.moneda == 'SECUNDARIA' else Decimal('0.01')
+            if abs(fila.descuadre_en_moneda) > tolerancia:
+                return True
+        return False
 
 
 class CierrePorMetodoPago(models.Model):

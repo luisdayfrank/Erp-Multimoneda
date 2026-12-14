@@ -184,22 +184,47 @@ class GestionCajaAPIView(APIView):
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
     def put(self, request):
-        sesion = SesionCaja.objects.filter(usuario=request.user, estado='ABIERTA').first()
-        if not sesion:
-            return Response({"error": "No tienes ninguna caja abierta para cerrar."}, status=status.HTTP_400_BAD_REQUEST)
-
-        serializer = SesionCajaSerializer(sesion, data=request.data, partial=True)
-        if serializer.is_valid():
-            serializer.save(estado='CERRADA', fecha_cierre=timezone.now())
-            # FASE 1B: crear el snapshot de cierre aunque el flujo legacy cierre
-            # "a ciegas". Nunca rompe el cierre; si algo falla, se ignora.
-            cierre_service.cierre_minimo_para_legacy(
-                sesion, request.user,
-                sesion.reporte_cierre_principal,
-                sesion.reporte_cierre_secundaria,
+        # Cierre legacy: un único camino atómico. La sesión NO se marca CERRADA
+        # hasta que el snapshot (CierreCaja) se crea correctamente. Si algo falla,
+        # se hace rollback y el turno sigue abierto.
+        try:
+            declarado_p = Decimal(str(request.data.get('reporte_cierre_principal', '0') or '0'))
+            declarado_s = Decimal(str(request.data.get('reporte_cierre_secundaria', '0') or '0'))
+        except Exception:
+            return Response(
+                {"error": "Los montos de cierre deben ser numéricos."},
+                status=status.HTTP_400_BAD_REQUEST,
             )
-            return Response(serializer.data, status=status.HTTP_200_OK)
-        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+        try:
+            with transaction.atomic():
+                sesion = (
+                    SesionCaja.objects.select_for_update()
+                    .filter(usuario=request.user, estado='ABIERTA')
+                    .first()
+                )
+                if not sesion:
+                    return Response(
+                        {"error": "No tienes ninguna caja abierta para cerrar."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                cierre_service.crear_cierre(
+                    sesion, request.user,
+                    declarado_efectivo_principal=declarado_p,
+                    declarado_efectivo_secundaria=declarado_s,
+                    observacion='Cierre registrado por el flujo legacy (PUT /pos/caja/).',
+                )
+                sesion.refresh_from_db()
+        except ValueError as e:
+            return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+        except Exception:
+            logger.exception("Error al cerrar caja por el flujo legacy")
+            return Response(
+                {"error": "No se pudo registrar el cierre. El turno sigue abierto."},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        return Response(SesionCajaSerializer(sesion).data, status=status.HTTP_200_OK)
 
 
 class CatalogoPosAPIView(APIView):
@@ -2720,37 +2745,67 @@ class CierreCajaAPIView(APIView):
     Body:
       - declarado_efectivo_principal  (requerido, USD contado en gaveta)
       - declarado_efectivo_secundaria (requerido, BS contado en gaveta)
-      - declarado_por_metodo          (opcional: [{metodo_id, declarado_en_moneda}])
+      - declarado_por_metodo          (opcional/legado: se guarda en el snapshot,
+                                       pero el efectivo se deriva del conteo global)
       - observacion, firma_cajero     (opcionales)
     """
     permission_classes = [IsAuthenticated, IsCajeroOrSuperior]
 
     def post(self, request):
-        sesion = SesionCaja.objects.filter(usuario=request.user, estado='ABIERTA').first()
-        if not sesion:
-            return Response({"error": "No tienes una caja abierta para cerrar."},
-                            status=status.HTTP_400_BAD_REQUEST)
+        # Ambos conteos deben venir explícitos (0.00 es válido) para que un
+        # campo olvidado no se interprete como "gaveta vacía" y cierre a ciegas.
+        if (
+            'declarado_efectivo_principal' not in request.data
+            or 'declarado_efectivo_secundaria' not in request.data
+            or request.data.get('declarado_efectivo_principal') in (None, '')
+            or request.data.get('declarado_efectivo_secundaria') in (None, '')
+        ):
+            return Response(
+                {"error": "Debes indicar el conteo físico de USD y BS (puede ser 0.00)."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         try:
-            declarado_p = Decimal(str(request.data.get('declarado_efectivo_principal', '0')))
-            declarado_s = Decimal(str(request.data.get('declarado_efectivo_secundaria', '0')))
+            declarado_p = Decimal(str(request.data.get('declarado_efectivo_principal')))
+            declarado_s = Decimal(str(request.data.get('declarado_efectivo_secundaria')))
         except Exception:
             return Response({"error": "Los montos declarados deben ser numéricos."},
                             status=status.HTTP_400_BAD_REQUEST)
 
+        if declarado_p < 0 or declarado_s < 0:
+            return Response({"error": "El conteo físico no puede ser negativo."},
+                            status=status.HTTP_400_BAD_REQUEST)
+
         try:
-            cierre = cierre_service.crear_cierre(
-                sesion,
-                request.user,
-                declarado_efectivo_principal=declarado_p,
-                declarado_efectivo_secundaria=declarado_s,
-                declarado_por_metodo=request.data.get('declarado_por_metodo'),
-                observacion=str(request.data.get('observacion', '') or ''),
-                firma_cajero=str(request.data.get('firma_cajero', '') or ''),
-            )
+            with transaction.atomic():
+                sesion = (
+                    SesionCaja.objects.select_for_update()
+                    .filter(usuario=request.user, estado='ABIERTA')
+                    .first()
+                )
+                if not sesion:
+                    return Response({"error": "No tienes una caja abierta para cerrar."},
+                                    status=status.HTTP_400_BAD_REQUEST)
+
+                cierre = cierre_service.crear_cierre(
+                    sesion,
+                    request.user,
+                    declarado_efectivo_principal=declarado_p,
+                    declarado_efectivo_secundaria=declarado_s,
+                    declarado_por_metodo=request.data.get('declarado_por_metodo'),
+                    observacion=str(request.data.get('observacion', '') or ''),
+                    firma_cajero=str(request.data.get('firma_cajero', '') or ''),
+                )
         except ValueError as e:
             return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+        except Exception:
+            logger.exception("Error al crear el cierre de caja")
+            return Response(
+                {"error": "No se pudo registrar el cierre. El turno sigue abierto."},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
 
+        data = CierreCajaSerializer(cierre).data
         return Response({
             "mensaje": "Cierre de caja registrado exitosamente.",
             "cierre_id": cierre.id,
@@ -2758,6 +2813,10 @@ class CierreCajaAPIView(APIView):
             "descuadre_secundaria": float(cierre.descuadre_secundaria),
             "descuadre_total_principal": float(cierre.descuadre_total_principal),
             "requiere_revision": cierre.requiere_revision,
+            # El frontend arma ticket y reporte desde el cierre GUARDADO.
+            "por_metodo": data["por_metodo"],
+            "cierre": data,
+            "snapshot": cierre.snapshot_json,
         }, status=status.HTTP_201_CREATED)
 
 
